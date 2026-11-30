@@ -59,7 +59,11 @@ pub struct ValidatedFill {
     pub compute_unit_price: u64,
 }
 
-/// Given the knowledge of the order, validate the fill transaction
+/// Given the knowledge of the order, validate the fill transaction.
+///
+/// The maker and taker must both be required signers, but neither has to be the fee payer or
+/// sit at a particular index. When signing, put the maker's signature at the maker's index among
+/// the required signers; do not assume index 0.
 pub fn validate_fill_sanitized_message(
     sanitized_message: &SanitizedMessage,
     order: Order,
@@ -84,12 +88,6 @@ fn validate_fill_inner(
 ) -> Result<ValidatedFill> {
     let mut flash_tracker = FlashTracker::default();
     let mut fill_index = None;
-    let fee_payer = sanitized_message.fee_payer();
-    ensure!(
-        fee_payer == &order.maker,
-        "Fee payer was not the expected maker {fee_payer} but was {}",
-        order.maker,
-    );
 
     let num_signers = sanitized_message
         .get_signature_details()
@@ -99,15 +97,28 @@ fn validate_fill_inner(
         "Expected 2 or 3 signers, got {num_signers}"
     );
 
-    // 2 signers: [maker, taker]
-    // 3 signers: [maker, ata payer, taker]
-    let taker_is_signer = sanitized_message
+    // Signers are identified by pubkey, never by position. The fee payer (account 0) may be the
+    // maker, the taker or one additional signer (e.g. an ATA payer or a fee sponsor), so the
+    // maker and taker can sit at any signer index. The signer cap above allows at most one
+    // signer besides the two of them, and every instruction that could spend a signer's
+    // authority is vetted below.
+    ensure!(
+        order.maker != order.taker,
+        "Maker and taker must be different accounts"
+    );
+    let signers = sanitized_message
         .account_keys()
         .iter()
         .take(num_signers as usize)
-        .skip(1)
-        .any(|key| key == &order.taker);
-    ensure!(taker_is_signer, "Taker is not among the signers");
+        .collect::<Vec<_>>();
+    ensure!(
+        signers.contains(&&order.maker),
+        "Maker is not among the signers"
+    );
+    ensure!(
+        signers.contains(&&order.taker),
+        "Taker is not among the signers"
+    );
 
     let expected_receiver = order.receiver.filter(|r| r != &order.taker);
     let expected_integrator = order.integrator_fee.as_ref();
@@ -179,6 +190,9 @@ fn validate_fill_inner(
             ensure!(input_mint == &order.input_mint, "Invalid input mint");
             ensure!(output_mint == &order.output_mint, "Invalid output mint");
 
+            // Bytes after the three declared arguments are intentionally ignored: the program
+            // decodes with a streaming Borsh read and does the same, and a trailing off-chain
+            // metadata region is present on live fills. Only the declared prefix is ever read.
             let fill_ix = order_engine::client::args::Fill::deserialize(&mut ix_data)
                 .map_err(|e| anyhow!("Invalid fill ix data {e}"))?;
 
@@ -1827,6 +1841,411 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "sync_native must come after the native-SOL integrator-fee transfer"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Signer / fee-payer identity tests (jup-ag/rfq-webhook-toolkit#96)
+    //
+    // The validator must identify the maker and the taker by pubkey, not by position, and must
+    // not require the maker to be the fee payer.
+    // ---------------------------------------------------------------------------------------
+
+    /// Fresh keys and fixed economics shared by the signer / fee-payer tests.
+    struct SignerCase {
+        taker: Pubkey,
+        maker: Pubkey,
+        input_mint: Pubkey,
+        output_mint: Pubkey,
+    }
+
+    impl SignerCase {
+        const IN_AMOUNT: u64 = 100;
+        const OUT_AMOUNT: u64 = 200;
+        const EXPIRE_AT: i64 = 1_000;
+
+        fn new() -> Self {
+            Self {
+                taker: Pubkey::new_unique(),
+                maker: Pubkey::new_unique(),
+                input_mint: Pubkey::new_unique(),
+                output_mint: Pubkey::new_unique(),
+            }
+        }
+
+        /// The order the validator is asked to check (no receiver, no integrator fee).
+        fn order(&self) -> Order {
+            Order {
+                taker: self.taker,
+                maker: self.maker,
+                in_amount: Self::IN_AMOUNT,
+                input_mint: self.input_mint,
+                out_amount: Self::OUT_AMOUNT,
+                output_mint: self.output_mint,
+                expire_at: Self::EXPIRE_AT,
+                receiver: None,
+                output_decimals: 6,
+                integrator_fee: None,
+            }
+        }
+
+        /// A fill instruction that matches [`Self::order`], with maker and taker as signers.
+        fn fill_ix(&self) -> Instruction {
+            build_fill_ix(
+                self.taker,
+                self.maker,
+                self.input_mint,
+                self.output_mint,
+                Some(Pubkey::new_unique()),
+                token::ID,
+                Self::IN_AMOUNT,
+                Self::OUT_AMOUNT,
+                Self::EXPIRE_AT,
+            )
+        }
+
+        /// Compiles `[cu_price, cu_limit, ..ixs]` paid for by `fee_payer`.
+        fn message(&self, fee_payer: &Pubkey, ixs: Vec<Instruction>) -> SanitizedMessage {
+            let [cu_price_ix, cu_limit_ix] = cu_ixs();
+            let mut all = vec![cu_price_ix, cu_limit_ix];
+            all.extend(ixs);
+            make_sanitized_transaction(fee_payer, &all, Hash::new_unique())
+        }
+
+        /// Compiles and validates in one step.
+        fn check(
+            &self,
+            fee_payer: &Pubkey,
+            ixs: Vec<Instruction>,
+        ) -> anyhow::Result<ValidatedFill> {
+            validate_fill_sanitized_message(&self.message(fee_payer, ixs), self.order())
+        }
+    }
+
+    fn num_signers(msg: &SanitizedMessage) -> u64 {
+        msg.get_signature_details().num_transaction_signatures()
+    }
+
+    #[test]
+    fn test_signers_maker_is_fee_payer() {
+        // The pre-existing layout: [maker, taker]. Must keep working unchanged.
+        let case = SignerCase::new();
+        let msg = case.message(&case.maker, vec![case.fill_ix()]);
+        assert_eq!(msg.fee_payer(), &case.maker);
+        assert_eq!(num_signers(&msg), 2);
+
+        let validated = validate_fill_sanitized_message(&msg, case.order()).unwrap();
+        assert_eq!(validated.compute_unit_limit, 200_000);
+        assert_eq!(validated.compute_unit_price, 10_000);
+    }
+
+    #[test]
+    fn test_signers_taker_is_fee_payer() {
+        // Layout [taker, maker]: the taker pays the fee, so the maker is not at index 0 and the
+        // taker is not found by skipping the first signer.
+        let case = SignerCase::new();
+        let msg = case.message(&case.taker, vec![case.fill_ix()]);
+        assert_eq!(msg.fee_payer(), &case.taker);
+        assert_eq!(num_signers(&msg), 2);
+
+        validate_fill_sanitized_message(&msg, case.order()).unwrap();
+    }
+
+    #[test]
+    fn test_signers_third_party_pays_fee_only() {
+        // Layout [sponsor, taker, maker] where the sponsor appears in no instruction at all.
+        let case = SignerCase::new();
+        let sponsor = Pubkey::new_unique();
+        let msg = case.message(&sponsor, vec![case.fill_ix()]);
+        // A sponsor that appears nowhere else is a signer only because it pays the fee.
+        assert_eq!(msg.fee_payer(), &sponsor);
+        assert_eq!(num_signers(&msg), 3);
+
+        validate_fill_sanitized_message(&msg, case.order()).unwrap();
+    }
+
+    #[test]
+    fn test_signers_mainnet_shape_third_party_is_fee_payer_ata_payer_and_fill_signer() {
+        // The shape reported in issue #96 (a real mainnet transaction): one extra wallet is the
+        // fee payer (signer 0), pays for the receiver's ATA, and is appended to the Fill
+        // instruction as a signing remaining account. The maker sits at signer index 1 and the
+        // taker at index 2.
+        let taker = Pubkey::new_unique();
+        let maker = Pubkey::new_unique();
+        let sponsor = Pubkey::new_unique();
+        let receiver = Pubkey::new_unique();
+        let input_mint = Pubkey::new_unique();
+        let output_mint = Pubkey::new_unique();
+        let (in_amount, out_amount, expire_at, decimals) = (100, 200, 1_000, 6);
+
+        let taker_output_ata =
+            get_associated_token_address_with_program_id(&taker, &output_mint, &token::ID);
+        let receiver_ata =
+            get_associated_token_address_with_program_id(&receiver, &output_mint, &token::ID);
+
+        let create_ata_ix = Instruction {
+            program_id: associated_token::ID,
+            accounts: vec![
+                AccountMeta::new(sponsor, true),
+                AccountMeta::new(receiver_ata, false),
+                AccountMeta::new_readonly(receiver, false),
+                AccountMeta::new_readonly(output_mint, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+                AccountMeta::new_readonly(token::ID, false),
+            ],
+            data: vec![1],
+        };
+        let mut fill_ix = build_fill_ix(
+            taker,
+            maker,
+            input_mint,
+            output_mint,
+            Some(taker_output_ata),
+            token::ID,
+            in_amount,
+            out_amount,
+            expire_at,
+        );
+        // Dynamic remaining account: a signer that is not part of the 11 declared accounts.
+        fill_ix
+            .accounts
+            .push(AccountMeta::new_readonly(sponsor, true));
+        let transfer_ix = transfer_checked_ix(
+            token::ID,
+            taker_output_ata,
+            output_mint,
+            receiver_ata,
+            taker,
+            out_amount,
+            decimals,
+        );
+
+        let [cu_price_ix, cu_limit_ix] = cu_ixs();
+        let msg = make_sanitized_transaction(
+            &sponsor,
+            &[
+                cu_price_ix,
+                cu_limit_ix,
+                create_ata_ix,
+                fill_ix,
+                transfer_ix,
+            ],
+            Hash::new_unique(),
+        );
+        assert_eq!(msg.fee_payer(), &sponsor);
+        assert_eq!(num_signers(&msg), 3);
+        assert_ne!(msg.account_keys().get(0), Some(&maker));
+
+        validate_fill_sanitized_message(
+            &msg,
+            Order {
+                taker,
+                maker,
+                in_amount,
+                input_mint,
+                out_amount,
+                output_mint,
+                expire_at,
+                receiver: Some(receiver),
+                output_decimals: decimals,
+                integrator_fee: None,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_signers_extra_remaining_accounts_on_fill_are_accepted() {
+        // The program reads `remaining_accounts`, so a Fill with more than the 11 declared
+        // accounts is valid: here 12 (one unsigned) and 13 (unsigned + a signer).
+        let case = SignerCase::new();
+
+        let mut fill_ix = case.fill_ix();
+        assert_eq!(fill_ix.accounts.len(), 11);
+        fill_ix
+            .accounts
+            .push(AccountMeta::new(Pubkey::new_unique(), false));
+        assert_eq!(fill_ix.accounts.len(), 12);
+        let msg = case.message(&case.maker, vec![fill_ix.clone()]);
+        assert_eq!(num_signers(&msg), 2);
+        validate_fill_sanitized_message(&msg, case.order()).unwrap();
+
+        fill_ix
+            .accounts
+            .push(AccountMeta::new_readonly(Pubkey::new_unique(), true));
+        assert_eq!(fill_ix.accounts.len(), 13);
+        let msg = case.message(&case.maker, vec![fill_ix]);
+        assert_eq!(num_signers(&msg), 3);
+        validate_fill_sanitized_message(&msg, case.order()).unwrap();
+    }
+
+    #[test]
+    fn test_signers_reject_missing_maker_signer() {
+        let case = SignerCase::new();
+        let sponsor = Pubkey::new_unique();
+
+        // The Fill lists the maker as a non-signer, and a bystander signer keeps the signer
+        // count in range (sponsor, taker, bystander = 3) so only the identity check can fail.
+        let mut fill_ix = case.fill_ix();
+        fill_ix.accounts[1].is_signer = false;
+        fill_ix
+            .accounts
+            .push(AccountMeta::new_readonly(Pubkey::new_unique(), true));
+        let err = case.check(&sponsor, vec![fill_ix]).unwrap_err();
+        assert_eq!(err.to_string(), "Maker is not among the signers");
+
+        // Same with the taker paying: only one signer is left, which the count limit rejects.
+        let mut fill_ix = case.fill_ix();
+        fill_ix.accounts[1].is_signer = false;
+        let err = case.check(&case.taker, vec![fill_ix]).unwrap_err();
+        assert_eq!(err.to_string(), "Expected 2 or 3 signers, got 1");
+    }
+
+    #[test]
+    fn test_signers_reject_missing_taker_signer() {
+        let case = SignerCase::new();
+
+        // The maker pays and a bystander keeps the count in range (maker, bystander = 2).
+        let mut fill_ix = case.fill_ix();
+        fill_ix.accounts[0].is_signer = false;
+        fill_ix
+            .accounts
+            .push(AccountMeta::new_readonly(Pubkey::new_unique(), true));
+        let err = case.check(&case.maker, vec![fill_ix]).unwrap_err();
+        assert_eq!(err.to_string(), "Taker is not among the signers");
+
+        // Only the maker signs: the count limit rejects it.
+        let mut fill_ix = case.fill_ix();
+        fill_ix.accounts[0].is_signer = false;
+        let err = case.check(&case.maker, vec![fill_ix]).unwrap_err();
+        assert_eq!(err.to_string(), "Expected 2 or 3 signers, got 1");
+    }
+
+    #[test]
+    fn test_signers_reject_third_party_standing_in_for_taker() {
+        // An unrelated wallet pays the fee and signs, the maker signs, but the taker does not.
+        // A third signer must never be accepted as a substitute for the taker.
+        let case = SignerCase::new();
+        let sponsor = Pubkey::new_unique();
+
+        let mut fill_ix = case.fill_ix();
+        fill_ix.accounts[0].is_signer = false;
+        let err = case.check(&sponsor, vec![fill_ix]).unwrap_err();
+        assert_eq!(err.to_string(), "Taker is not among the signers");
+    }
+
+    #[test]
+    fn test_signers_reject_more_than_three_signers_with_third_party_fee_payer() {
+        // [sponsor, taker, maker] plus a distinct extra signer on the Fill = 4 signers.
+        let case = SignerCase::new();
+        let sponsor = Pubkey::new_unique();
+
+        let mut fill_ix = case.fill_ix();
+        fill_ix
+            .accounts
+            .push(AccountMeta::new_readonly(Pubkey::new_unique(), true));
+        let msg = case.message(&sponsor, vec![fill_ix]);
+        assert_eq!(num_signers(&msg), 4);
+
+        let err = validate_fill_sanitized_message(&msg, case.order()).unwrap_err();
+        assert_eq!(err.to_string(), "Expected 2 or 3 signers, got 4");
+    }
+
+    #[test]
+    fn test_signers_reject_maker_equal_to_taker() {
+        // With one identity serving as both roles, "maker and taker both sign" would be
+        // satisfied by a single signature; the order must name two different accounts.
+        let mut case = SignerCase::new();
+        case.taker = case.maker;
+
+        let mut fill_ix = case.fill_ix();
+        fill_ix
+            .accounts
+            .push(AccountMeta::new_readonly(Pubkey::new_unique(), true));
+        let msg = case.message(&case.maker, vec![fill_ix]);
+        assert_eq!(num_signers(&msg), 2);
+
+        let err = validate_fill_sanitized_message(&msg, case.order()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Maker and taker must be different accounts"
+        );
+    }
+
+    // The program ignores bytes after the three declared arguments (Anchor decodes arguments
+    // with a streaming Borsh read), and Jupiter documents a trailing off-chain metadata region.
+    // The validator must accept it, but only ever read the arguments from the declared prefix.
+
+    /// A Fill instruction whose data is the declared 32 bytes followed by `tail`.
+    fn fill_ix_with_tail(case: &SignerCase, tail: &[u8]) -> Instruction {
+        let mut fill_ix = case.fill_ix();
+        fill_ix.data.extend_from_slice(tail);
+        fill_ix
+    }
+
+    #[test]
+    fn test_fill_data_32_bytes_is_accepted() {
+        let case = SignerCase::new();
+        let fill_ix = case.fill_ix();
+        assert_eq!(fill_ix.data.len(), 32);
+        case.check(&case.maker, vec![fill_ix]).unwrap();
+    }
+
+    #[test]
+    fn test_fill_data_trailing_bytes_are_accepted() {
+        let case = SignerCase::new();
+        let tails: [&[u8]; 4] = [
+            // 3-byte region, as in this repository's README.
+            &[0x64, 0x00, 0x00],
+            // 5-byte region, as in the Jupiter developer documentation.
+            &[0x64, 0x00, 0x01, 0x0a, 0x00],
+            // 8-byte tail as observed on mainnet in issue #96. Its meaning is unknown; the
+            // validator must neither interpret nor reject it.
+            &[0x25, 0x3c, 0xef, 0xac, 0x69, 0x20, 0x94, 0x06],
+            // An arbitrary longer tail: nothing after the arguments is ever read.
+            &[0xff; 16],
+        ];
+        for tail in tails {
+            let fill_ix = fill_ix_with_tail(&case, tail);
+            assert_eq!(fill_ix.data.len(), 32 + tail.len());
+            // Same result whichever signer pays the fee.
+            case.check(&case.maker, vec![fill_ix.clone()]).unwrap();
+            case.check(&case.taker, vec![fill_ix]).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_fill_data_trailing_bytes_cannot_override_arguments() {
+        // The prefix carries a wrong `output_amount`; the tail is a valid encoding of the right
+        // one. The arguments must come from the declared prefix, so this must be rejected.
+        let case = SignerCase::new();
+        let mut fill_ix = case.fill_ix();
+        fill_ix.data = order_engine::client::args::Fill {
+            input_amount: SignerCase::IN_AMOUNT,
+            output_amount: SignerCase::OUT_AMOUNT + 1,
+            expire_at: SignerCase::EXPIRE_AT,
+        }
+        .data();
+        fill_ix
+            .data
+            .extend_from_slice(&SignerCase::OUT_AMOUNT.to_le_bytes());
+
+        let err = case.check(&case.maker, vec![fill_ix]).unwrap_err();
+        assert_eq!(err.to_string(), "Invalid fill ix");
+    }
+
+    #[test]
+    fn test_fill_data_truncated_arguments_are_rejected() {
+        // Tolerating trailing bytes must not become tolerating missing ones.
+        let case = SignerCase::new();
+        let mut fill_ix = case.fill_ix();
+        fill_ix.data.pop();
+        assert_eq!(fill_ix.data.len(), 31);
+
+        let err = case.check(&case.maker, vec![fill_ix]).unwrap_err();
+        assert!(
+            err.to_string().starts_with("Invalid fill ix data"),
+            "unexpected error: {err}"
         );
     }
 }
