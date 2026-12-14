@@ -48,9 +48,8 @@ pub struct QuoteRequest {
     #[schema(examples("internal", "integrator"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// `secondPrice` when the quote enters a second-price auction: the best quote still wins, but
-    /// its fill carries the next-ranked quote's amounts, which are never worse for you than your
-    /// own. Absent for a first-price auction, where a quote fills at its own amounts.
+    /// `secondPrice`: the best quote fills at the next-ranked quote's amounts, never worse for
+    /// you. Absent: first price.
     #[schema(examples("secondPrice"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auction: Option<String>,
