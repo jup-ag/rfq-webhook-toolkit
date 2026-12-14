@@ -48,6 +48,12 @@ pub struct QuoteRequest {
     #[schema(examples("internal", "integrator"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// `secondPrice` when the quote enters a second-price auction: the best quote still wins, but
+    /// its fill carries the next-ranked quote's amounts, which are never worse for you than your
+    /// own. Absent for a first-price auction, where a quote fills at its own amounts.
+    #[schema(examples("secondPrice"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auction: Option<String>,
 }
 
 /// Order to be fulfilled by the Market Maker
@@ -73,14 +79,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_is_optional_on_the_wire() {
+    fn source_and_auction_are_optional_on_the_wire() {
         let json = r#"{"requestId":"r","quoteId":"q","tokenIn":"a","amount":"1","tokenOut":"b","quoteType":"exactIn","protocol":"v1","feeBps":0}"#;
         let req: QuoteRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.source, None);
-        assert!(!serde_json::to_string(&req).unwrap().contains("source"));
+        assert_eq!(req.auction, None);
+        let wire = serde_json::to_string(&req).unwrap();
+        assert!(!wire.contains("source") && !wire.contains("auction"));
 
-        let with_source = format!(r#"{{"source":"integrator",{}"#, &json[1..]);
-        let req: QuoteRequest = serde_json::from_str(&with_source).unwrap();
+        let with_both = format!(
+            r#"{{"source":"integrator","auction":"secondPrice",{}"#,
+            &json[1..]
+        );
+        let req: QuoteRequest = serde_json::from_str(&with_both).unwrap();
         assert_eq!(req.source.as_deref(), Some("integrator"));
+        assert_eq!(req.auction.as_deref(), Some("secondPrice"));
     }
 }
